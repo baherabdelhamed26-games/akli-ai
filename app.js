@@ -81,6 +81,22 @@ function localParse(text){
   return out;
 }
 const FOOD_LIST=FOODS.map(f=>`${f.id}|${f.name}|${f.unitG?f.unit+'='+f.unitG+'g':'-'}|حصة=${f.serv}g`).join('\n');
+async function aiFetch(body,ms,onWait){
+  for(let attempt=0;attempt<2;attempt++){
+    const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),ms);
+    try{
+      const r=await fetch(AI_URL,{method:'POST',signal:ctl.signal,headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+      if(r.status===402||r.status===429){
+        const t=await r.text();const m=t.match(/after\s+(\d+)s/);const w=Math.min(50,(m?+m[1]:30)+1);
+        if(attempt===0){clearTimeout(to);if(onWait)onWait(w);await new Promise(x=>setTimeout(x,w*1000));continue}
+        throw new Error('limit');
+      }
+      if(!r.ok)throw new Error('ai '+r.status);
+      return await r.json();
+    }finally{clearTimeout(to)}
+  }
+  throw new Error('limit');
+}
 async function aiParse(text){
   const sys=`أنت محلل تغذية مصري خبير. المستخدم بيكتب أكله باللهجة المصرية. حلله لأصناف منفصلة وارجع JSON فقط بالشكل ده بدون أي شرح:
 {"items":[{"text":"الجزء من الكلام","food_id":"معرّف من القائمة أو null","name":"اسم الصنف بالعربي","grams":رقم,"est":null أو {"kcal":رقم,"p":رقم,"c":رقم,"f":رقم,"fib":رقم,"sug":رقم},"note":"ملحوظة قصيرة أو فاضي"}]}
@@ -92,11 +108,9 @@ async function aiParse(text){
 - ممنوع تدمج أصناف مختلفة في صنف واحد. الوجبة المركبة (زي ساندوتش) افصلها لو الكميات واضحة.
 قائمة الأصناف (id|الاسم|الوحدة|الحصة):
 ${FOOD_LIST}`;
-  const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),28000);
   try{
-    const r=await fetch(AI_URL,{method:'POST',signal:ctl.signal,headers:{'content-type':'application/json'},body:JSON.stringify({model:'openai',messages:[{role:'system',content:sys},{role:'user',content:text}],response_format:{type:'json_object'},temperature:0.2})});
-    if(!r.ok)throw new Error('ai '+r.status);
-    const j=await r.json();let c=j.choices[0].message.content.trim().replace(/^```json|```$/g,'');
+    const j=await aiFetch({model:'openai',messages:[{role:'system',content:sys},{role:'user',content:text}],response_format:{type:'json_object'},temperature:0.2},40000,w=>{const b=document.querySelector('#calcb');if(b)b.innerHTML='<span class="spin"></span> الذكاء الاصطناعي مشغول، ثواني ('+w+')...'});
+    let c=j.choices[0].message.content.trim().replace(/^```json|```$/g,'');
     const o=JSON.parse(c);if(!o.items||!o.items.length)throw new Error('empty');
     const out=[];
     for(const it of o.items){
@@ -108,7 +122,7 @@ ${FOOD_LIST}`;
       }else out.push({text:it.text||'',foodId:null,name:String(it.name||it.text||'صنف').slice(0,60),grams:r0(g),per100:null,est:false,note:'مش لاقيين بيانات للصنف ده، اختار صنف قريب من القاعدة أو احذفه'});
     }
     return out;
-  }finally{clearTimeout(to)}
+  }catch(e){throw e}
 }
 
 // ---------- render shell ----------
@@ -305,10 +319,14 @@ async function sendChat(q){
   const msgs=[{role:'system',content:sys},...S.chat.slice(-10).map(m=>({role:m.r==='u'?'user':'assistant',content:m.t}))];
   let ans;
   try{
-    const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),40000);
-    const r=await fetch(AI_URL,{method:'POST',signal:ctl.signal,headers:{'content-type':'application/json'},body:JSON.stringify({model:'openai',messages:msgs,temperature:0.6})});
-    clearTimeout(to);if(!r.ok)throw new Error('x');const j=await r.json();ans=(j.choices[0].message.content||'').trim();if(!ans)throw new Error('empty');
-  }catch(e){ans='معلش، المساعد مش متاح دلوقتي. جرب تاني بعد شوية. وفي الوقت ده تقدر تشوف اقتراحات القاعدة فوق اللي بتناسب المتبقي ليك. 🙏'}
+    const j=await aiFetch({model:'openai',messages:msgs,temperature:0.6},50000,w=>{S.chat.push({r:'a',t:'المساعد مشغول لحظات، هرد عليك بعد '+w+' ثانية...'});drawChat(true)});
+    S.chat=S.chat.filter(m=>!/^المساعد مشغول لحظات/.test(m.t));
+    ans=(j.choices[0].message.content||'').trim();if(!ans)throw new Error('empty');
+  }catch(e){
+    S.chat=S.chat.filter(m=>!/^المساعد مشغول لحظات/.test(m.t));
+    const rem={kcal:T.kcal-D.kcal,p:T.p-D.p,c:T.c-D.c,f:T.f-D.f},sg=suggestions(rem);
+    ans='المساعد الذكي مشغول دلوقتي، جرب تاني بعد دقيقة. 🙏\nفاضلك: **'+r0(rem.kcal)+' سعر** و **'+r0(rem.p)+' جم بروتين** النهارده.'+(sg.length&&rem.kcal>80?'\nاقتراحات تكمل بيها يومك:\n'+sg.slice(0,4).map(x=>'- '+x.f.name+' ('+x.g+' جم): '+r0(x.k)+' سعر، '+r0(x.p)+' جم بروتين').join('\n'):'');
+  }
   S.chat.push({r:'a',t:ans});S.busy=false;
   try{localStorage.setItem('akli.chat.'+S.user.email,JSON.stringify(S.chat.slice(-30)))}catch(e){}
   drawChat();
